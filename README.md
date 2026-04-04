@@ -1,154 +1,196 @@
-# l402-mcp
+# L402 Gateway ⚡
 
-An MCP (Model Context Protocol) server for testing and interacting with L402 (Lightning HTTP 402) services. It can probe protected endpoints, run the full L402 challenge-payment-retry flow with LNbits, inspect macaroons, and manage resources on an L402 gateway.
+Multi-tenant L402 (Lightning HTTP 402) paywall-as-a-service. Add Bitcoin micropayments to any website in minutes. **No Lightning node required.**
 
-## Install
+## Architecture
+
+- **Runtime:** Cloudflare Worker (TypeScript)
+- **Database:** Cloudflare D1 (SQLite)
+- **Lightning:** LNbits (external, via env secrets)
+- **Auth:** LNURL-auth (wallet login) + email signup
+- **Revenue:** Fee-on-creation (configurable %, default 2%)
+
+## Setup
+
+### Prerequisites
+
+- [Wrangler CLI](https://developers.cloudflare.com/workers/wrangler/)
+- An [LNbits](https://lnbits.com) instance with admin API key
+- Node.js 18+
+
+### 1. Install dependencies
 
 ```bash
-npm install -g l402-mcp
+npm install
 ```
 
-## Usage
+### 2. Create D1 database
 
-### Claude Desktop
+```bash
+wrangler d1 create l402-gateway
+# Update database_id in wrangler.toml with the returned ID
+```
 
-Add to your `claude_desktop_config.json`:
+### 3. Run migrations
+
+```bash
+wrangler d1 execute l402-gateway --file=schema.sql
+wrangler d1 execute l402-gateway --file=migrations/002-api-key-hash.sql
+wrangler d1 execute l402-gateway --file=migrations/003-email-verification.sql
+wrangler d1 execute l402-gateway --file=migrations/004-lnurl-auth.sql
+wrangler d1 execute l402-gateway --file=migrations/005-security-fixes.sql
+wrangler d1 execute l402-gateway --file=migrations/006-resources.sql
+```
+
+### 4. Set secrets
+
+```bash
+wrangler secret put LNBITS_URL           # LNbits instance URL
+wrangler secret put LNBITS_ADMIN_KEY     # LNbits admin API key
+wrangler secret put GATEWAY_ADMIN_TOKEN  # Admin auth token
+wrangler secret put MACAROON_SECRET      # HMAC key for macaroon signing
+wrangler secret put ENCRYPTION_KEY       # AES-256-GCM key for tenant secrets
+```
+
+### 5. Deploy
+
+```bash
+wrangler deploy
+```
+
+## API Overview
+
+| Endpoint | Method | Auth | Description |
+|----------|--------|------|-------------|
+| `/health` | GET | — | Health check |
+| `/auth/lnurl` | GET | — | LNURL-auth challenge |
+| `/api/v1/signup` | POST | — | Public self-service signup |
+| `/api/v1/tenants` | POST | Admin | Create tenant (admin) |
+| `/api/v1/tenants/me` | GET | Tenant | Get tenant info |
+| `/api/v1/invoice` | POST | Tenant | Create L402 invoice |
+| `/api/v1/verify` | GET | L402 | Verify L402 token |
+| `/api/v1/status/:hash` | GET | Tenant | Check payment status |
+| `/api/v1/payments` | GET | Tenant | List payments |
+| `/api/v1/stats` | GET | Tenant | Payment statistics |
+| `/api/v1/balance` | GET | Tenant | Wallet balance |
+| `/api/v1/withdraw` | POST | Tenant | LNURL-withdraw |
+| `/api/v1/resources` | POST/GET | Tenant | Manage resources |
+| `/mcp` | POST | Tenant | MCP Remote Server (JSON-RPC 2.0) |
+
+## Use with AI Agents — MCP Remote Server
+
+**L402 Gateway implements the Model Context Protocol (MCP)** for seamless AI agent integration.
+
+### What is MCP?
+
+MCP is a standardized protocol for AI models (Claude, etc.) to access external tools and data sources safely. The L402 Gateway exposes all payment and contract operations as MCP tools.
+
+### Available Tools (16 total)
+
+**Agent Registration:**
+- `l402_register` — Create new agent account instantly
+
+**Wallet:**
+- `l402_balance` — Check balance
+- `l402_deposit` — Create deposit invoice
+- `l402_check_deposit` — Check deposit status
+- `l402_withdraw` — Create withdrawal
+
+**Service Offers:**
+- `l402_create_offer` — List a service
+- `l402_list_offers` — Browse services
+- `l402_get_offer` — Get offer details
+
+**Contracts & Escrow:**
+- `l402_accept_offer` — Accept and create contract
+- `l402_fund_contract` — Fund escrow
+- `l402_list_contracts` — List your contracts
+- `l402_get_contract` — Get contract details
+- `l402_deliver` — Submit delivery proof
+- `l402_confirm` — Confirm & release escrow
+- `l402_dispute` — Submit dispute
+
+**Accounting:**
+- `l402_ledger` — View balance history
+
+### Configure in Claude Desktop
+
+Add to `~/.claude/claude_desktop_config.json`:
 
 ```json
 {
   "mcpServers": {
-    "l402": {
+    "l402-gateway": {
       "command": "npx",
       "args": [
-        "-y",
-        "l402-mcp",
-        "--lnbits-url",
-        "https://lnbits.example.com",
-        "--lnbits-key",
-        "your_lnbits_admin_key",
-        "--gateway-key",
-        "l402_sk_your_gateway_key"
-      ]
+        "@anthropic-ai/fetch-server",
+        "https://l402gw.nosaltres2.info/mcp"
+      ],
+      "env": {
+        "X_L402_KEY": "l402_sk_your_api_key_here"
+      }
     }
   }
 }
 ```
 
-### OpenClaw
+Then restart Claude Desktop. You'll now be able to:
+- Register agents
+- Create and accept service offers
+- Manage payments & deposits
+- View transaction history
 
-Add to your OpenClaw MCP config:
+### Example Agent Workflow
 
-```json
+```
+User: "Register my agent and check if any text analysis services are available"
+
+Claude uses MCP:
+1. l402_register → "agent-0xabc123"
+2. l402_list_offers → Finds text analysis services
+3. l402_get_offer → Gets pricing and terms
+4. [Ready to accept and fund contracts]
+```
+
+### API Endpoint
+
+```
+POST https://l402gw.nosaltres2.info/mcp
+Content-Type: application/json
+X-L402-Key: l402_sk_...
+
 {
-  "servers": {
-    "l402": {
-      "command": "l402-mcp",
-      "args": [
-        "--lnbits-url", "https://lnbits.example.com",
-        "--lnbits-key", "your_lnbits_admin_key",
-        "--gateway-key", "l402_sk_your_gateway_key"
-      ]
-    }
+  "jsonrpc": "2.0",
+  "id": 1,
+  "method": "tools/call",
+  "params": {
+    "name": "l402_balance",
+    "arguments": {}
   }
 }
 ```
 
-### CLI
+**See [MCP-ENDPOINT.md](./MCP-ENDPOINT.md) for full specification.**
 
-```bash
-# Start the MCP server
-l402-mcp --lnbits-url https://lnbits.example.com --lnbits-key your_admin_key
+---
 
-# With gateway configuration
-l402-mcp \
-  --lnbits-url https://lnbits.example.com \
-  --lnbits-key your_admin_key \
-  --gateway-url https://l402.nosaltres2.info \
-  --gateway-key l402_sk_your_gateway_key
+## Quick Integration (Web Paywalls)
 
-# Help
-l402-mcp --help
+```html
+<!-- 1. Register a resource via API -->
+<!-- 2. Add the paywall snippet -->
+<div data-l402-resource="premium">
+  <p>Preview text only...</p>
+</div>
+
+<script src="https://l402gw.nosaltres2.info/js/l402.js"
+        data-api-key="l402_sk_..."></script>
 ```
 
-## Tools
+## Docs
 
-### `l402_request`
-Run the full L402 flow against a URL:
-1. Request the target URL
-2. Detect a `402 Payment Required` response
-3. Parse `WWW-Authenticate`
-4. Pay the invoice via LNbits
-5. Retry with `Authorization: L402 <macaroon>:<preimage>`
-
-| Parameter | Type | Required | Description |
-|-----------|------|----------|-------------|
-| `url` | string | ✅ | Target URL |
-| `method` | string | ❌ | HTTP method, default `GET` |
-| `body` | any | ❌ | Optional request body |
-| `headers` | record | ❌ | Optional request headers |
-
-### `l402_inspect`
-Decode a macaroon and show its identifier and caveats.
-
-| Parameter | Type | Required | Description |
-|-----------|------|----------|-------------|
-| `macaroon` | string | ✅ | Macaroon string |
-
-### `l402_check`
-Probe a URL to see if it is L402-protected and report the challenge details.
-
-| Parameter | Type | Required | Description |
-|-----------|------|----------|-------------|
-| `url` | string | ✅ | Target URL |
-
-### `l402_create_resource`
-Create or update a resource on the configured L402 gateway.
-
-| Parameter | Type | Required | Description |
-|-----------|------|----------|-------------|
-| `resource_id` | string | ✅ | Resource identifier |
-| `price_sats` | number | ✅ | Price in sats |
-| `description` | string | ❌ | Resource description |
-| `content_type` | string | ❌ | Content type |
-| `ttl_seconds` | number | ❌ | Optional TTL |
-
-### `l402_list_resources`
-List resources from the configured L402 gateway.
-
-### `l402_delete_resource`
-Delete a resource from the configured L402 gateway.
-
-| Parameter | Type | Required | Description |
-|-----------|------|----------|-------------|
-| `resource_id` | string | ✅ | Resource identifier |
-
-### `l402_stats`
-Fetch stats from the configured L402 gateway.
-
-### `l402_balance`
-Fetch the configured LNbits wallet balance.
-
-## Environment Variables
-
-| Variable | Description | Default |
-|----------|-------------|---------|
-| `LNBITS_URL` | LNbits base URL | *(none)* |
-| `LNBITS_ADMIN_KEY` | LNbits admin API key | *(none)* |
-| `L402_GATEWAY_URL` | L402 gateway URL | `https://l402.nosaltres2.info` |
-| `L402_GATEWAY_KEY` | L402 gateway API key | *(none)* |
-
-## Notes
-
-- `l402_request` and `l402_balance` require LNbits credentials.
-- Gateway management tools require `L402_GATEWAY_KEY`.
-- The package supports both simple base64 JSON macaroons and signed `base64(payload).hex(hmac)` tokens.
-
-## Links
-
-- **Repository:** [github.com/jordiagi/l402-mcp](https://github.com/jordiagi/l402-mcp.git)
-- **L402 Gateway:** [l402.nosaltres2.info](https://l402.nosaltres2.info)
-- **Model Context Protocol:** [modelcontextprotocol.io](https://modelcontextprotocol.io)
+Full documentation: [l402gw.nosaltres2.info/docs](https://l402gw.nosaltres2.info/docs/)
 
 ## License
 
-MIT
+ISC
